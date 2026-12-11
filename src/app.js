@@ -213,10 +213,14 @@ function open(idx, rendition) {
   if (item.video) {
     // Video entry: `full` is the poster still, shown until the viewer plays.
     // preload="none" (in the markup) means no clip bytes load until then. The
-    // poster's dimensions size the box so the still is not letterboxed.
+    // poster's dimensions size the box so the still is not letterboxed, and fix
+    // its width (still capped by the CSS max-width) so it never follows the
+    // decoded frame: an adaptive stream switching renditions would otherwise
+    // resize the player mid-play.
     viewerVideo.poster = assetUrl(item.full);
     attachClip(item.video);
     viewerVideo.style.aspectRatio = `${item.width} / ${item.height}`;
+    viewerVideo.style.width = `${item.width}px`;
     viewerVideo.setAttribute('aria-label', label);
     viewerVideo.hidden = false;
     viewerImg.hidden = true;
