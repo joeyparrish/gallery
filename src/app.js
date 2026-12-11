@@ -251,7 +251,9 @@ function open(idx, rendition, clipMode = 'lazy') {
 
   viewer.hidden = false;
   document.body.classList.add('viewer-open');
-  viewer.querySelector('[data-close]').focus();
+  // Focus the clip, so the keyboard drives its controls (space plays and
+  // pauses); otherwise the close button.
+  (item.video ? viewerVideo : viewer.querySelector('[data-close]')).focus();
 
   if (item.video) attachClip(item.video, clipMode);
 
