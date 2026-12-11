@@ -79,7 +79,8 @@ function init() {
   if (grid) grid.addEventListener('click', onGridClick);
 
   // Honor the current route on load: a work page opens straight into its work.
-  syncToLocation();
+  // Nobody clicked, so a video does not autoplay, but it buffers so play is quick.
+  syncToLocation('preload');
 }
 
 // ---- URL helpers -------------------------------------------------------
@@ -140,12 +141,13 @@ function whenLoaded(img, cb) {
 // on a deep link, which fires popstate in this document instead of loading the
 // index), there is no grid here to show, so load the real index rather than just
 // hiding the overlay, which would strip back to the baked static figure.
-function syncToLocation() {
+// `clipMode` says how a video work starts (see attachClip).
+function syncToLocation(clipMode) {
   const { slug, rendition } = parseRoute(location.pathname, location.hash, ROOT_PATH);
   const idx = slug ? indexOfSlug(slug) : -1;
   const action = locationAction(idx >= 0, isIndexDoc);
   if (action === 'open') {
-    open(idx, rendition);
+    open(idx, rendition, clipMode);
     trackView();
   } else if (action === 'navigate') {
     location.replace(INDEX_URL); // replace, so the forward entry to the work survives
@@ -155,8 +157,10 @@ function syncToLocation() {
   }
 }
 
+// Back/forward is often a quick skim through history: a video landed on this way
+// neither plays nor downloads until asked.
 function onPopState() {
-  syncToLocation();
+  syncToLocation('lazy');
 }
 
 function onGridClick(e) {
@@ -174,7 +178,7 @@ function onGridClick(e) {
   e.preventDefault();
   // Tag this entry so close() knows the (live) index is directly behind it.
   history.pushState({ indexBehind: true }, '', workUrl(slug));
-  open(idx, 'main');
+  open(idx, 'main', 'autoplay');
   trackView();
 }
 
@@ -192,7 +196,9 @@ function trackView() {
 
 // ---- Detail viewer -----------------------------------------------------
 
-function open(idx, rendition) {
+// `clipMode` says how a video work starts: 'autoplay', 'preload' or 'lazy' (see
+// attachClip). Image works ignore it.
+function open(idx, rendition, clipMode = 'lazy') {
   const item = state.items[idx];
   if (!item) return;
 
@@ -211,14 +217,13 @@ function open(idx, rendition) {
   const label = item.a11yText;
 
   if (item.video) {
-    // Video entry: `full` is the poster still, shown until the viewer plays.
-    // preload="none" (in the markup) means no clip bytes load until then. The
-    // poster's dimensions size the box so the still is not letterboxed, and fix
-    // its width (still capped by the CSS max-width) so it never follows the
-    // decoded frame: an adaptive stream switching renditions would otherwise
-    // resize the player mid-play.
+    // Video entry: `full` is the poster still, shown until the clip plays. The
+    // clip itself is attached once the viewer is up (below). The poster's
+    // dimensions size the box so the still is not letterboxed, and fix its
+    // width (still capped by the CSS max-width) so it never follows the decoded
+    // frame: an adaptive stream switching renditions would otherwise resize the
+    // player mid-play.
     viewerVideo.poster = assetUrl(item.full);
-    attachClip(item.video);
     viewerVideo.style.aspectRatio = `${item.width} / ${item.height}`;
     viewerVideo.style.width = `${item.width}px`;
     viewerVideo.setAttribute('aria-label', label);
@@ -247,6 +252,8 @@ function open(idx, rendition) {
   viewer.hidden = false;
   document.body.classList.add('viewer-open');
   viewer.querySelector('[data-close]').focus();
+
+  if (item.video) attachClip(item.video, clipMode);
 
   // Once the focused media is ready, warm the neighbors so stepping and toggling
   // are instant, without competing with the focused image's own load. A video's
@@ -282,7 +289,13 @@ function resetViewerMedia() {
   clip = null;
   if (player) {
     // Shaka built the element's source (a MediaSource); let it take that down.
-    shakaTeardown = player.destroy().catch((err) => console.error(err));
+    const teardown = player
+      .destroy()
+      .catch((err) => console.error(err))
+      .then(() => {
+        if (shakaTeardown === teardown) shakaTeardown = null;
+      });
+    shakaTeardown = teardown;
   } else {
     viewerVideo.removeAttribute('src');
     viewerVideo.load(); // flush the media element so buffering stops
@@ -333,7 +346,7 @@ function step(delta) {
   const nextIdx = (state.current + delta + count) % count;
   const carry = { indexBehind: !!(history.state && history.state.indexBehind) };
   history.replaceState(carry, '', workUrl(state.items[nextIdx].slug));
-  open(nextIdx, 'main');
+  open(nextIdx, 'main', 'autoplay'); // the visitor chose to move here, like a grid click
   trackView();
 }
 
@@ -351,26 +364,41 @@ function onKeydown(e) {
 // it is HLS in a browser that needs one.
 let clip = null;
 
-// Settles once the last Shaka player has let go of the video element. Giving the
-// element a new source waits on it, so a teardown still finishing cannot clear
-// the source of the clip that replaced it.
-let shakaTeardown = Promise.resolve();
+// While a Shaka player is still letting go of the video element, a promise that
+// settles once it has; otherwise null. Giving the element a new source waits on
+// it, so a teardown still finishing cannot clear the source of the clip that
+// replaced it.
+let shakaTeardown = null;
 
-function attachClip(url) {
+// Give the viewer's video element its clip. `mode` says how it starts:
+//   'autoplay': play now. The visitor clicked or stepped to this work, so the
+//               browser allows sound.
+//   'preload':  buffer the start, but wait for the play button.
+//   'lazy':     load nothing until the play button is pressed.
+function attachClip(url, mode) {
   const session = { abort: new AbortController(), player: null };
   clip = session;
-  shakaTeardown.then(() => {
+  viewerVideo.preload = mode === 'lazy' ? 'none' : 'auto';
+  const start = () => {
     if (session.abort.signal.aborted) return;
-    if (isHlsUrl(url) && !canPlayHlsNatively(viewerVideo)) attachHls(url, session);
-    else viewerVideo.src = url;
-  });
+    if (isHlsUrl(url) && !canPlayHlsNatively(viewerVideo)) {
+      attachHls(url, session, mode);
+      return;
+    }
+    viewerVideo.src = url;
+    if (mode === 'autoplay') viewerVideo.play().catch(() => {}); // blocked: the visitor presses play
+  };
+  // Start synchronously when nothing is tearing down, so an autoplay call to
+  // play() lands inside the click that asked for it, as Safari requires.
+  if (shakaTeardown) shakaTeardown.then(start);
+  else start();
 }
 
 // Play an HLS clip through Shaka Player. Attaching sets up Media Source
-// Extensions, so the native controls work right away, but the playlist and its
-// segments are not fetched until the visitor presses play, matching
-// preload="none" for every other clip.
-async function attachHls(url, session) {
+// Extensions, so the native controls work right away. In 'lazy' mode the
+// playlist and its segments are not fetched until the visitor presses play;
+// otherwise loading starts at once, and 'autoplay' then plays.
+async function attachHls(url, session, mode) {
   const { signal } = session.abort;
   try {
     const shaka = await loadShaka();
@@ -384,10 +412,12 @@ async function attachHls(url, session) {
     player.addEventListener('error', (e) => console.error('HLS playback error', e.detail));
     await player.attach(viewerVideo);
     if (signal.aborted) return;
-    if (viewerVideo.paused && !(await playRequested(signal))) return;
+    if (mode === 'lazy' && viewerVideo.paused && !(await playRequested(signal))) return;
     await player.load(url);
     if (signal.aborted) return;
-    if (viewerVideo.paused) viewerVideo.play().catch(() => {});
+    // 'lazy' only got here because play was pressed. In 'preload', a press
+    // during the load leaves the element unpaused, so it plays without help.
+    if (mode !== 'preload' && viewerVideo.paused) viewerVideo.play().catch(() => {});
   } catch (err) {
     if (signal.aborted) return;
     console.error(err);
