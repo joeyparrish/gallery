@@ -9,6 +9,7 @@
 // upgrades into the same interactive viewer.
 
 import { parseRoute, locationAction, closeAction } from './routing.js';
+import { isHlsUrl, canPlayHlsNatively, loadShaka } from './hls.js';
 
 const viewer = document.getElementById('viewer');
 const viewerImg = viewer.querySelector('.viewer__img');
@@ -214,7 +215,7 @@ function open(idx, rendition) {
     // preload="none" (in the markup) means no clip bytes load until then. The
     // poster's dimensions size the box so the still is not letterboxed.
     viewerVideo.poster = assetUrl(item.full);
-    viewerVideo.src = item.video;
+    attachClip(item.video);
     viewerVideo.style.aspectRatio = `${item.width} / ${item.height}`;
     viewerVideo.setAttribute('aria-label', label);
     viewerVideo.hidden = false;
@@ -271,9 +272,17 @@ function toggleRendition() {
 // or downloading once the viewer navigates away or closes.
 function resetViewerMedia() {
   if (!viewerVideo.paused) viewerVideo.pause();
-  viewerVideo.removeAttribute('src');
   viewerVideo.removeAttribute('poster');
-  viewerVideo.load(); // flush the media element so buffering stops
+  const player = clip && clip.player;
+  if (clip) clip.abort.abort();
+  clip = null;
+  if (player) {
+    // Shaka built the element's source (a MediaSource); let it take that down.
+    shakaTeardown = player.destroy().catch((err) => console.error(err));
+  } else {
+    viewerVideo.removeAttribute('src');
+    viewerVideo.load(); // flush the media element so buffering stops
+  }
   viewerImg.removeAttribute('src');
 }
 
@@ -329,6 +338,67 @@ function onKeydown(e) {
   if (e.key === 'Escape') close();
   else if (e.key === 'ArrowLeft') step(-1);
   else if (e.key === 'ArrowRight') step(1);
+}
+
+// ---- Clips -------------------------------------------------------------
+
+// The clip on screen, if any: an AbortController that cancels setup still in
+// flight once the viewer moves on, and the Shaka player driving the clip, if
+// it is HLS in a browser that needs one.
+let clip = null;
+
+// Settles once the last Shaka player has let go of the video element. Giving the
+// element a new source waits on it, so a teardown still finishing cannot clear
+// the source of the clip that replaced it.
+let shakaTeardown = Promise.resolve();
+
+function attachClip(url) {
+  const session = { abort: new AbortController(), player: null };
+  clip = session;
+  shakaTeardown.then(() => {
+    if (session.abort.signal.aborted) return;
+    if (isHlsUrl(url) && !canPlayHlsNatively(viewerVideo)) attachHls(url, session);
+    else viewerVideo.src = url;
+  });
+}
+
+// Play an HLS clip through Shaka Player. Attaching sets up Media Source
+// Extensions, so the native controls work right away, but the playlist and its
+// segments are not fetched until the visitor presses play, matching
+// preload="none" for every other clip.
+async function attachHls(url, session) {
+  const { signal } = session.abort;
+  try {
+    const shaka = await loadShaka();
+    if (signal.aborted) return;
+    if (!shaka.Player.isBrowserSupported()) {
+      viewerVideo.src = url; // nothing better to try; the browser reports its own error
+      return;
+    }
+    const player = new shaka.Player();
+    session.player = player;
+    player.addEventListener('error', (e) => console.error('HLS playback error', e.detail));
+    await player.attach(viewerVideo);
+    if (signal.aborted) return;
+    if (viewerVideo.paused && !(await playRequested(signal))) return;
+    await player.load(url);
+    if (signal.aborted) return;
+    if (viewerVideo.paused) viewerVideo.play().catch(() => {});
+  } catch (err) {
+    if (signal.aborted) return;
+    console.error(err);
+    // If Shaka never took the element, hand it the playlist anyway so the
+    // browser shows its own "cannot play" state instead of a dead play button.
+    if (!session.player) viewerVideo.src = url;
+  }
+}
+
+// Resolves true when the video starts playing, or false if `signal` aborts first.
+function playRequested(signal) {
+  return new Promise((resolve) => {
+    viewerVideo.addEventListener('play', () => resolve(true), { once: true, signal });
+    signal.addEventListener('abort', () => resolve(false), { once: true });
+  });
 }
 
 // Kick off last, once every module-level binding above (including the preload
