@@ -317,6 +317,11 @@ body.viewer-open .work-detail {
   box-shadow: 0 40px 90px -40px var(--shadow-deep);
 }
 
+.viewer__video:focus-visible {
+  /* Don't show the focus outline on the video frame. */
+  outline: none;
+}
+
 /* The image and video share the frame; only one is shown per entry. Guard the
    hidden attribute since a display rule would otherwise defeat it. */
 .viewer__img[hidden],
