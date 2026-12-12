@@ -72,6 +72,10 @@ function init() {
     if (e.target === viewer) close();
   });
   document.addEventListener('keydown', onKeydown);
+  // Fires when the device rotates, not when a desktop window is resized.
+  if (screen.orientation) {
+    screen.orientation.addEventListener('change', onOrientationChange);
+  }
 
   // On the index, grid items are real links to work URLs; intercept clicks to
   // open the viewer in place instead of loading the standalone page.
@@ -357,6 +361,28 @@ function onKeydown(e) {
   if (e.key === 'Escape') close();
   else if (e.key === 'ArrowLeft') step(-1);
   else if (e.key === 'ArrowRight') step(1);
+}
+
+// Rotating to landscape while a clip is up takes it fullscreen; rotating back to
+// portrait leaves. The Fullscreen spec lets a user-generated orientation change
+// stand in for a click, so no gesture is needed. iPhone Safari has no element
+// fullscreen, only the video's own webkitEnterFullscreen.
+function onOrientationChange() {
+  if (state.current === -1 || viewerVideo.hidden) return;
+  const landscape = screen.orientation.type.startsWith('landscape');
+  const fullscreen =
+    document.fullscreenElement === viewerVideo || viewerVideo.webkitDisplayingFullscreen;
+  try {
+    if (landscape && !fullscreen) {
+      if (viewerVideo.requestFullscreen) viewerVideo.requestFullscreen().catch(() => {});
+      else if (viewerVideo.webkitEnterFullscreen) viewerVideo.webkitEnterFullscreen();
+    } else if (!landscape && fullscreen) {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else viewerVideo.webkitExitFullscreen();
+    }
+  } catch {
+    // Refused (e.g. no permission without a gesture): the inline player stays.
+  }
 }
 
 // ---- Clips -------------------------------------------------------------
