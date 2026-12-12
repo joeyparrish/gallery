@@ -10,6 +10,7 @@
 
 import { parseRoute, locationAction, closeAction } from './routing.js';
 import { isHlsUrl, canPlayHlsNatively, loadShaka } from './hls.js';
+import { physicalOrientation } from './orientation.js';
 
 const viewer = document.getElementById('viewer');
 const viewerImg = viewer.querySelector('.viewer__img');
@@ -76,6 +77,7 @@ function init() {
   if (screen.orientation) {
     screen.orientation.addEventListener('change', onOrientationChange);
   }
+  document.addEventListener('fullscreenchange', onFullscreenChange);
 
   // On the index, grid items are real links to work URLs; intercept clicks to
   // open the viewer in place instead of loading the standalone page.
@@ -370,19 +372,54 @@ function onKeydown(e) {
 function onOrientationChange() {
   if (state.current === -1 || viewerVideo.hidden) return;
   const landscape = screen.orientation.type.startsWith('landscape');
-  const fullscreen =
-    document.fullscreenElement === viewerVideo || viewerVideo.webkitDisplayingFullscreen;
+  if (landscape && !clipFullscreen()) enterClipFullscreen();
+  else if (!landscape && clipFullscreen()) exitClipFullscreen();
+}
+
+function clipFullscreen() {
+  return document.fullscreenElement === viewerVideo || !!viewerVideo.webkitDisplayingFullscreen;
+}
+
+function enterClipFullscreen() {
   try {
-    if (landscape && !fullscreen) {
-      if (viewerVideo.requestFullscreen) viewerVideo.requestFullscreen().catch(() => {});
-      else if (viewerVideo.webkitEnterFullscreen) viewerVideo.webkitEnterFullscreen();
-    } else if (!landscape && fullscreen) {
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      else viewerVideo.webkitExitFullscreen();
-    }
+    if (viewerVideo.requestFullscreen) viewerVideo.requestFullscreen().catch(() => {});
+    else if (viewerVideo.webkitEnterFullscreen) viewerVideo.webkitEnterFullscreen();
   } catch {
     // Refused (e.g. no permission without a gesture): the inline player stays.
   }
+}
+
+function exitClipFullscreen() {
+  try {
+    if (document.fullscreenElement === viewerVideo) document.exitFullscreen().catch(() => {});
+    else if (viewerVideo.webkitDisplayingFullscreen) viewerVideo.webkitExitFullscreen();
+  } catch {
+    // Already gone: nothing to undo.
+  }
+}
+
+// Chrome on Android locks the screen to landscape while a landscape video is
+// fullscreen, so turning the phone back upright neither rotates the screen nor
+// fires an orientation change. While the clip is fullscreen, also watch how the
+// device is physically held, and leave when it turns from landscape to portrait.
+// Only that turn counts: entering fullscreen (e.g. from the player's button)
+// while the phone is still upright must not throw the visitor straight back out.
+let heldAs = null;
+
+function onFullscreenChange() {
+  if (document.fullscreenElement === viewerVideo) {
+    heldAs = null;
+    window.addEventListener('deviceorientation', onDeviceOrientation);
+  } else {
+    window.removeEventListener('deviceorientation', onDeviceOrientation);
+  }
+}
+
+function onDeviceOrientation(e) {
+  const now = physicalOrientation(e.beta, e.gamma);
+  if (!now) return; // flat or diagonal: keep the last clear reading
+  if (heldAs === 'landscape' && now === 'portrait') exitClipFullscreen();
+  heldAs = now;
 }
 
 // ---- Clips -------------------------------------------------------------
