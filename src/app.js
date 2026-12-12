@@ -78,6 +78,7 @@ function init() {
     screen.orientation.addEventListener('change', onOrientationChange);
   }
   document.addEventListener('fullscreenchange', onFullscreenChange);
+  viewerVideo.addEventListener('loadedmetadata', onClipMetadata);
 
   // On the index, grid items are real links to work URLs; intercept clicks to
   // open the viewer in place instead of loading the standalone page.
@@ -380,13 +381,44 @@ function clipFullscreen() {
   return document.fullscreenElement === viewerVideo || !!viewerVideo.webkitDisplayingFullscreen;
 }
 
+// Chromium on Android (Chrome, Brave, ...) locks the screen to landscape when a
+// landscape video goes fullscreen, and mostly holds that lock until fullscreen
+// ends. Turning the phone upright then neither rotates the screen nor fires an
+// orientation change, so onOrientationChange could never leave. When rotation
+// is what took the clip fullscreen, auto-rotate is evidently on, so release that
+// lock and let the screen follow the device again. Fullscreen entered from the
+// player's own button keeps the lock, so the clip still fills the screen there.
+let rotatedIntoFullscreen = false;
+
 function enterClipFullscreen() {
   try {
-    if (viewerVideo.requestFullscreen) viewerVideo.requestFullscreen().catch(() => {});
-    else if (viewerVideo.webkitEnterFullscreen) viewerVideo.webkitEnterFullscreen();
+    if (viewerVideo.requestFullscreen) {
+      viewerVideo
+        .requestFullscreen()
+        .then(() => {
+          rotatedIntoFullscreen = true;
+          releaseOrientationLock();
+        })
+        .catch(() => {});
+    } else if (viewerVideo.webkitEnterFullscreen) {
+      viewerVideo.webkitEnterFullscreen();
+    }
   } catch {
     // Refused (e.g. no permission without a gesture): the inline player stays.
   }
+}
+
+// Chromium takes its lock in its own fullscreenchange handler, or on
+// loadedmetadata if the clip had none yet; the timeout lands after either.
+function releaseOrientationLock() {
+  setTimeout(() => {
+    if (!rotatedIntoFullscreen || document.fullscreenElement !== viewerVideo) return;
+    try {
+      screen.orientation.unlock();
+    } catch {
+      // No Screen Orientation API: there is no lock to release either.
+    }
+  }, 0);
 }
 
 function exitClipFullscreen() {
@@ -398,12 +430,13 @@ function exitClipFullscreen() {
   }
 }
 
-// Chrome on Android locks the screen to landscape while a landscape video is
-// fullscreen, so turning the phone back upright neither rotates the screen nor
-// fires an orientation change. While the clip is fullscreen, also watch how the
-// device is physically held, and leave when it turns from landscape to portrait.
-// Only that turn counts: entering fullscreen (e.g. from the player's button)
-// while the phone is still upright must not throw the visitor straight back out.
+// Whatever way fullscreen was entered, also watch how the device is physically
+// held, and leave when it turns from landscape to portrait. This covers the
+// player's button, where Chromium's landscape lock stays in place. Browsers that
+// withhold motion sensors (Brave) never fire this, so it is a supplement to the
+// lock release above, not a replacement. Only that turn counts: entering
+// fullscreen while the phone is still upright must not throw the visitor
+// straight back out.
 let heldAs = null;
 
 function onFullscreenChange() {
@@ -411,8 +444,15 @@ function onFullscreenChange() {
     heldAs = null;
     window.addEventListener('deviceorientation', onDeviceOrientation);
   } else {
+    rotatedIntoFullscreen = false;
     window.removeEventListener('deviceorientation', onDeviceOrientation);
   }
+}
+
+// A clip that had no metadata yet when it went fullscreen gets Chromium's lock
+// only now; release it again if rotation is what took it fullscreen.
+function onClipMetadata() {
+  if (rotatedIntoFullscreen) releaseOrientationLock();
 }
 
 function onDeviceOrientation(e) {
